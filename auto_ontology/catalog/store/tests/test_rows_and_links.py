@@ -22,14 +22,17 @@ from __future__ import annotations
 import os
 import uuid
 
+import pandas as pd
 import pytest
 
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import Table, select  # noqa: E402
 
 from auto_ontology.catalog.constants import Edges, Labels, Props  # noqa: E402
 from auto_ontology.catalog.model.node import CatalogNode  # noqa: E402
+from auto_ontology.catalog.model.schema import Schema  # noqa: E402
+from auto_ontology.catalog.sql_parse import populate_queries  # noqa: E402
 from auto_ontology.catalog.store import queries as pg_queries  # noqa: E402
 from auto_ontology.catalog.store import registry  # noqa: E402
 from auto_ontology.catalog.store.rows import resolve_id, upsert_row  # noqa: E402
@@ -306,6 +309,72 @@ def test_repeated_sql_link_does_not_duplicate() -> None:
         s.sql_query__table.select().where(s.sql_query__table.c.table_id == table_id)
     )
     assert len(rows) == 1
+
+
+@pytest.mark.parametrize(
+    ("statement", "link_table", "condition"),
+    [
+        (
+            "SELECT o.id FROM shop.orders o JOIN shop.customer c ON c.id = o.id",
+            s.column__join,
+            "customer.id = orders.id",
+        ),
+        (
+            "SELECT id FROM shop.orders UNION ALL SELECT id FROM shop.customer",
+            s.column__union,
+            "customer.id | orders.id",
+        ),
+    ],
+    ids=["join", "union_all"],
+)
+def test_identical_sql_keeps_sources_from_both_databases(
+    statement: str, link_table: Table, condition: str
+) -> None:
+    """A second catalog can resolve the same statement to different ids."""
+    tables, columns = set(), set()
+
+    def catalog() -> dict[str, Schema]:
+        name = _db_name()
+        table_rows, column_rows = [], []
+        for table in ("orders", "customer"):
+            tid, cid = _column(name, table, "id")
+            tables.add(tid)
+            columns.add(cid)
+            row = {"table_schema": "shop", "table_name": table}
+            table_rows.append(dict(row, id=tid))
+            column_rows.append(dict(row, id=cid, column_name="id", data_type="int"))
+        return {
+            "shop": Schema(
+                schema_tables_df=pd.DataFrame(table_rows),
+                schema_columns_df=pd.DataFrame(column_rows),
+                is_creation_mode=False,
+            )
+        }
+
+    a, b = catalog(), catalog()
+    sql = f"{statement} /* {uuid.uuid4()} */"
+    rows = pd.DataFrame([{"query_text": sql, "end_time": pd.Timestamp.now(tz="UTC")}])
+    try:
+        for schemas in (a, b, b):
+            assert populate_queries(schemas, rows, 1, ["postgres"]) == []
+
+        (stored,) = store().query_read(
+            select(s.sql_query).where(s.sql_query.c.sql_full_query == sql)
+        )
+        assert stored["total_counter"] == 3
+        sql_id = stored["id"]
+        links = pg_queries.load_sqls_to_tables().set_index("sql_id").loc[sql_id]
+        assert set(links["tbls"]) == tables
+        assert set(links["cols"]) == columns
+        edges = store().query_read(
+            select(link_table.c.refs).where(link_table.c.source_column_id.in_(columns))
+        )
+        assert len(edges) == 2
+        assert all(row["refs"] == [f"{sql_id}|{condition}"] for row in edges)
+    finally:
+        store().query_write(
+            s.sql_query.delete().where(s.sql_query.c.sql_full_query == sql)
+        )
 
 
 def test_unknown_link_shape_raises() -> None:

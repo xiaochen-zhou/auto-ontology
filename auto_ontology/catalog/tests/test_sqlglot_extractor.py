@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 import pandas as pd
+import pytest
 
 from auto_ontology.catalog.parsers.sqlglot_extractor import (
     extract_tables_and_columns,
@@ -233,6 +234,50 @@ def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup() ->
         {"public": schema},
     )
     assert result.tables["orders"].columns == {"id", "amount"}
+
+
+@pytest.mark.parametrize(
+    ("projection", "output", "expected"),
+    [
+        ("customer_id AS buyer", "buyer", {"customer_id"}),
+        ("customer_id + 1 AS buyer", "buyer", {"customer_id"}),
+        ("1 AS buyer", "buyer", set()),
+        ("customer_id", "customer_id", {"customer_id"}),
+        ("buyer", "buyer", {"buyer"}),
+    ],
+)
+def test_cte_output_matching_a_catalog_column(
+    projection: str, output: str, expected: set[str]
+) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "orders", "column_name": c} for c in ("customer_id", "buyer")]
+    )
+    result = extract_tables_and_columns(
+        f"WITH recent_orders AS (SELECT {projection} FROM sales.orders) "
+        f"SELECT recent_orders.{output} FROM recent_orders",
+        ["postgres"],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == expected
+
+
+def test_cte_output_names_are_scoped_to_their_definition() -> None:
+    """Only the inner c has an unexpanded star and needs schema fallback."""
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "orders", "column_name": c} for c in ("id", "buyer", "amount")]
+    )
+    result = extract_tables_and_columns(
+        """WITH c AS (SELECT id AS buyer, 1 AS amount FROM sales.orders)
+           SELECT c.buyer FROM c WHERE EXISTS (
+               WITH c AS (SELECT * FROM events)
+               SELECT 1 FROM c WHERE c.amount > 0
+           )""",
+        ["postgres"],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == {"id", "amount"}
 
 
 def test_extract_tables_and_columns_nested_derived_alias_shadowing_the_outer_alias() -> (

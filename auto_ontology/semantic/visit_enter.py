@@ -173,15 +173,23 @@ def terms_with_assignments(
 
 
 def _resolve_connector(database_name: str | None) -> "SQLDatabase | None":
-    """Return the loaded connector whose ``database_name`` matches, or None."""
+    """Prefer the exact database name for profiling and FK validation."""
     if not database_name:
         return None
     key = database_name.casefold()
+    matches = []
     for connector in get_connectors():
-        db = getattr(connector, "database_name", None)
-        if db is not None and db.casefold() == key:
+        name = getattr(connector, "database_name", None)
+        if name == database_name:
             return connector
-    return None
+        if isinstance(name, str) and name.casefold() == key:
+            matches.append(connector)
+    if len(matches) > 1:
+        # Returning None would let FK inference proceed without validation.
+        raise ValueError(
+            f"Ambiguous database name {database_name!r}, use the exact spelling"
+        )
+    return matches[0] if matches else None
 
 
 def execute_capped(connector: "SQLDatabase", sql: str) -> pd.DataFrame:

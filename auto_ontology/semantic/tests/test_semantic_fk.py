@@ -1366,6 +1366,15 @@ def test_column_attribute_embedding_includes_physical_table() -> None:
     assert rows[0]["metadata"]["content_metadata"]["is_unique"] is True
 
 
+def test_fk_validation_rejects_ambiguous_database_names() -> None:
+    sales = SimpleNamespace(database_name="sales")
+    exact = SimpleNamespace(database_name="Sales")
+    with patch("auto_ontology.connectors.registry._connectors", [sales, exact]):
+        assert semantic_fk._resolve_connector("Sales") is exact
+        with pytest.raises(ValueError, match="SALES"):
+            semantic_fk._resolve_connector("SALES")
+
+
 def test_resolution_logs_candidate_progress(caplog: pytest.LogCaptureFixture) -> None:
     candidates = [
         {"id": "col-1", "name": "customer_id", "table_name": "orders"},

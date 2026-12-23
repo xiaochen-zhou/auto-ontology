@@ -65,7 +65,6 @@ from typing import Any, NamedTuple
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlglot import exp
 
-from auto_ontology.connectors import get_connectors
 from auto_ontology.connectors.base import SQLDatabase
 from auto_ontology.utils.sql_limits import with_row_limit
 from auto_ontology.dal.attributes import (
@@ -92,6 +91,7 @@ from auto_ontology.semantic.fk_values import (
 )
 from auto_ontology.semantic.visit_enter import (
     KEY_DISTINCT_VALUES_LIMIT,
+    _resolve_connector,
     execute_capped,
     probe_ascending_distinct_values,
 )
@@ -584,16 +584,6 @@ def _deterministic_join_default(group: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-def _resolve_connector(database_name: str) -> SQLDatabase | None:
-    """Return the configured connector matching *database_name*."""
-    target = database_name.casefold()
-    for connector in get_connectors():
-        name = getattr(connector, "database_name", None)
-        if isinstance(name, str) and name.casefold() == target:
-            return connector
-    return None
 
 
 def _build_retriever(database_name: str) -> Retriever | None:

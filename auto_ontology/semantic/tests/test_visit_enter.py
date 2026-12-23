@@ -33,6 +33,7 @@ from auto_ontology.semantic.visit_enter import (
     _random_sample,
     _random_sample_sql,
     _read_count,
+    _resolve_connector,
     _sample_key,
     _sampling_breaker,
     calculate_columns_profiling,
@@ -978,6 +979,23 @@ def test_process_table_samples_nothing_when_pii_tags_are_unreadable(
     mock_key_probe.assert_not_called()
     assert ctx["columns"][0]["sample_values"] is None
     mock_clear.assert_called_once_with("t1", ["account_id"])
+
+
+def test_profiling_prefers_exact_database_names_before_casefolding() -> None:
+    sales = MagicMock(database_name="sales")
+    exact = MagicMock(database_name="Sales")
+    stock = MagicMock(database_name="Stock")
+    with patch(
+        "auto_ontology.semantic.visit_enter.get_connectors",
+        return_value=[sales, MagicMock(database_name="SALES"), exact, stock],
+    ):
+        assert _resolve_connector("Sales") is exact
+        assert _resolve_connector("sales") is sales
+        assert _resolve_connector("stock") is stock
+        assert _resolve_connector("unknown") is None
+        assert _resolve_connector(None) is None
+        with pytest.raises(ValueError, match="SaLeS"):
+            _resolve_connector("SaLeS")
 
 
 @patch("auto_ontology.semantic.visit_enter.get_connectors")

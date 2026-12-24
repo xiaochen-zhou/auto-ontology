@@ -175,6 +175,63 @@ def test_cte_output_name_matching_a_catalog_column(
     assert result.tables["sales.orders"].columns == expected
 
 
+@pytest.mark.parametrize("dialect", ["mysql", "clickhouse"])
+def test_mixed_case_cte_output_does_not_add_a_catalog_column(dialect: str) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "orders", "column_name": c} for c in ("customer_id", "buyer")]
+    )
+    result = extract_tables_and_columns(
+        """WITH orders AS (SELECT customer_id AS Buyer FROM sales.orders)
+           SELECT orders.Buyer FROM orders ORDER BY buyer""",
+        [dialect],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == {"customer_id"}
+
+
+@pytest.mark.parametrize(
+    ("dialect", "projection", "order_by", "expected"),
+    [
+        ("mysql", "Buyer", "buyer", {"customer_id"}),
+        ("mysql", "Buyer", "o.buyer", {"customer_id", "buyer"}),
+        ("postgres", '"Buyer"', "buyer", {"customer_id", "buyer"}),
+    ],
+)
+def test_sort_alias_keeps_explicit_input_references(
+    dialect: str, projection: str, order_by: str, expected: set[str]
+) -> None:
+    result = extract_tables_and_columns(
+        f"SELECT customer_id AS {projection} FROM sales.orders o ORDER BY {order_by}",
+        [dialect],
+        {},
+    )
+    assert result.tables["sales.orders"].columns == expected
+
+
+@pytest.mark.parametrize(
+    "sources", ["orders JOIN sales.customers c", "sales.customers c JOIN orders"]
+)
+def test_cte_join_key_does_not_leak_to_a_same_named_table(sources: str) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [
+            {"table_name": "orders", "column_name": "id"},
+            {"table_name": "orders", "column_name": "status"},
+            {"table_name": "customers", "column_name": "status"},
+        ]
+    )
+    result = extract_tables_and_columns(
+        f"""WITH orders AS (SELECT * FROM events)
+            SELECT orders.status FROM {sources} ON orders.status = c.status
+            WHERE EXISTS (SELECT 1 FROM sales.orders o WHERE o.id = 1)""",
+        ["postgres"],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == {"id"}
+    assert result.tables["sales.customers"].columns == {"status"}
+
+
 def test_join_through_a_cte_named_after_its_qualified_source() -> None:
     result = extract_tables_and_columns(
         """WITH orders AS (SELECT o.customer_id AS buyer FROM sales.orders o)
@@ -276,7 +333,10 @@ def test_extract_tables_and_columns_cte_alias_shadowing_the_outer_alias() -> Non
     ] == [("customers", "id", "returns", "customer_id")]
 
 
-def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup() -> None:
+@pytest.mark.parametrize(("source", "ref"), [("c", "c"), ("c AS x", "x")])
+def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup(
+    source: str, ref: str
+) -> None:
     """A column qualified by a CTE name is still attributed through all_schemas.
 
     ``events`` is not in the catalog, so ``c.amount`` cannot be resolved by
@@ -292,8 +352,8 @@ def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup() ->
         ]
     )
     result = extract_tables_and_columns(
-        """WITH c AS (SELECT * FROM events e)
-           SELECT c.amount FROM c JOIN orders o ON o.id = c.id""",
+        f"""WITH c AS (SELECT * FROM events e)
+            SELECT {ref}.amount FROM {source} JOIN orders o ON o.id = {ref}.id""",
         ["postgres"],
         {"public": schema},
     )

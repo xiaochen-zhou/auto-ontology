@@ -148,7 +148,9 @@ _DERIVED_SHADOW = "<derived>"
 _OUTPUT_CLAUSES = (exp.Group, exp.Having, exp.Order, exp.Qualify)
 
 
-def _is_output_reference(col: exp.Column, outputs: set[str] | None = None) -> bool:
+def _is_output_reference(
+    col: exp.Column, outputs: set[str] | None = None, *, dialect: str = ""
+) -> bool:
     """Whether a bare name refers to an output of its own SELECT."""
     # Stop at a subquery or aggregate. ORDER BY inside a window or WITHIN
     # GROUP reads inputs, while ORDER BY ABS(total) can use an output alias.
@@ -157,6 +159,9 @@ def _is_output_reference(col: exp.Column, outputs: set[str] | None = None) -> bo
         clause.parent, exp.Select
     ):
         return False
+    if isinstance(clause, exp.Order) and dialect in {"mysql", "clickhouse"}:
+        name = col.name.lower()
+        return any(name == output.lower() for output in clause.parent.named_selects)
     return col.name in (outputs if outputs is not None else clause.parent.named_selects)
 
 
@@ -288,7 +293,7 @@ def _build_scoped_alias_maps(
                 current = current.parent
             if real is not None:
                 column_tables[id(col)] = real
-            if real == _DERIVED_SHADOW and ref in cte_names:
+            if real == _DERIVED_SHADOW:
                 # The CTE body already accounts for explicit outputs' inputs.
                 # Only an unexpanded star can supply another column.
                 outputs = wildcard_cte_outputs.get((id(current), ref))
@@ -821,6 +826,13 @@ def extract_tables_and_columns(
     # derived from the ordered FROM + JOIN chain of each SELECT scope.
     join_keys: dict[str, set[str]] = {}
     for select in statement.find_all(exp.Select):
+        # MySQL column aliases are case-insensitive. Remember bare sort
+        # aliases before qualify() can turn them into table references.
+        if dialect == "mysql" and (order := select.args.get("order")):
+            for col in order.find_all(exp.Column):
+                if not col.table and _is_output_reference(col, dialect=dialect):
+                    col.meta["sort_alias"] = True
+
         from_clause = select.args.get(
             "from_"
         )  # sqlglot uses "from_" — "from" is a Python keyword
@@ -830,15 +842,13 @@ def extract_tables_and_columns(
         # Build the ordered list of real tables for this SELECT's join chain.
         chain: list[str] = []
         ft = from_clause.this
-        if isinstance(ft, exp.Table):
-            n = alias_map.get((ft.alias or ft.name).lower())
-            if n:
-                chain.append(n)
+        if isinstance(ft, exp.Table) and not _is_cte_reference(ft, cte_names):
+            chain.append(_qualified_table_name(ft))
         for join in joins:
             right = join.this
             right_name = None
-            if isinstance(right, exp.Table):
-                right_name = alias_map.get((right.alias or right.name).lower())
+            if isinstance(right, exp.Table) and not _is_cte_reference(right, cte_names):
+                right_name = _qualified_table_name(right)
 
             # Collect join-key column names from USING or equivalent ON conditions.
             # Some dialects (or sqlglot itself) convert USING to ON during parsing,
@@ -907,6 +917,8 @@ def extract_tables_and_columns(
 
     # Walk every Column node; after qualify, col.table names the resolved table/alias.
     for col in qualified.find_all(exp.Column):
+        if col.meta.get("sort_alias"):
+            continue
         col_name = col.name.lower() if col.name else None
         if not col_name:
             continue
@@ -922,7 +934,7 @@ def extract_tables_and_columns(
             result[real_table].columns.add(col_name)
         elif not table_ref or table_ref in cte_names:
             # qualify() may leave a projected CTE column bare in ORDER BY.
-            if not table_ref and _is_output_reference(col):
+            if not table_ref and _is_output_reference(col, dialect=dialect):
                 continue
             unresolved.add(col_name)
         # else: alias or subquery reference that doesn't map to a real table — skip.

@@ -63,6 +63,9 @@ def get_schemas(database_name: str | None = None) -> dict:
         return get_schemas_by_ids(schemas_ids)
 
     scoped_ids = fetch_schema_ids_for_database(database_name)
+    # The DAL treats an empty ID list as a request for every schema.
+    if not scoped_ids:
+        return {}
     return get_schemas_by_ids(scoped_ids)
 
 
@@ -72,8 +75,10 @@ def validate_sql(sql: str, dialects: list[str], schemas: dict) -> Any:
     Raises :class:`SqlParseError` when the SQL can't be parsed
     (sqlglot syntax / dialect error), doesn't resolve to any
     table known to the catalog, or names a column the catalog shows its
-    table does not have. The SQL is never executed.
+    table does not have, or explicitly names a catalog that cannot be
+    verified against its source. The SQL is never executed.
     """
+
     try:
         query_obj = parse_query_single(sql=sql, dialects=dialects, schemas=schemas)
     except Exception as exc:
@@ -86,7 +91,7 @@ def validate_sql(sql: str, dialects: list[str], schemas: dict) -> Any:
             "expression names no table. If the table is new, ingest its schema "
             "first.",
         )
-    unresolved = find_unresolved_columns(sql, query_obj.dialect_used, schemas)
+    unresolved = find_unresolved_columns(sql, query_obj.dialect_used, query_obj.schemas)
     if unresolved:
         raise SqlParseError(
             "SQL references columns the catalog does not have: "

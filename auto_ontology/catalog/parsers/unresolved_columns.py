@@ -24,7 +24,7 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError, ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-_CatalogColumns = dict[tuple[str, str], set[str]]
+_CatalogColumns = dict[tuple[str, str], list[str]]
 
 _LATERAL_COLUMN_ALIAS_DIALECTS = {
     "databricks",
@@ -33,24 +33,30 @@ _LATERAL_COLUMN_ALIAS_DIALECTS = {
     "snowflake",
 }
 
+POSTGRES_SYSTEM_COLUMNS = frozenset(
+    {"cmax", "cmin", "ctid", "tableoid", "xmax", "xmin"}
+)
+
 _PSEUDO_COLUMNS_BY_DIALECT = {
     "oracle": {"rowid"},
-    "postgres": {"cmax", "cmin", "ctid", "tableoid", "xmax", "xmin"},
+    "postgres": POSTGRES_SYSTEM_COLUMNS,
     "sqlite": {"_rowid_", "oid", "rowid"},
 }
 
 
-def _catalog_columns(all_schemas: dict) -> _CatalogColumns:
-    """Return ``{(schema, table): {column, ...}}``, all lower-cased."""
+def _catalog_columns(all_schemas: dict, *, ordered: bool) -> _CatalogColumns:
+    """Index folded column names in physical order for positional aliases."""
     columns: _CatalogColumns = {}
     for schema_name, schema in all_schemas.items():
         df = getattr(schema, "columns_df", None)
         if df is None or df.empty:
             continue
+        if ordered and "ordinal_position" in df:
+            df = df.sort_values("ordinal_position")
         skey = str(schema_name).lower()
         for table_name, column_name in zip(df["table_name"], df["column_name"]):
             key = (skey, str(table_name).lower())
-            columns.setdefault(key, set()).add(str(column_name).lower())
+            columns.setdefault(key, []).append(str(column_name).lower())
     return columns
 
 
@@ -66,9 +72,13 @@ def _table_columns(table: exp.Table, catalog: _CatalogColumns) -> set[str] | Non
     ]
     if not matches:
         return None
-    # A bare name present in several schemas may be any of them, so accept a
-    # column found in any.
-    return set().union(*matches)
+    # An alias list replaces the first N column names, leaving the rest
+    # visible. A bare table in multiple schemas may be any of them.
+    aliases = table.alias_column_names
+    visible = {alias.lower() for alias in aliases}
+    for columns in matches:
+        visible.update(columns[len(aliases) :])
+    return visible
 
 
 def _has_star(query: exp.Query) -> bool:
@@ -183,9 +193,18 @@ def _is_pseudo_column(column: exp.Column, dialect: str | None, scope: Scope) -> 
     while current is not None:
         sources = current.selected_sources
         if qualifier:
-            selected = sources.get(qualifier)
-            if selected is not None and isinstance(selected[1], exp.Table):
-                return True
+            selected = sources.get(column.table) or sources.get(qualifier)
+            if selected is None:
+                selected = next(
+                    (
+                        pair
+                        for name, pair in sources.items()
+                        if name.lower() == qualifier
+                    ),
+                    None,
+                )
+            if selected is not None:
+                return isinstance(selected[1], exp.Table)
         elif any(isinstance(source, exp.Table) for _node, source in sources.values()):
             return True
         if not current.can_be_correlated:
@@ -203,13 +222,14 @@ def find_unresolved_columns(
     for a bare one, in order of first appearance.  An empty list means none
     was proven missing, not that every column was verified.
     """
-    catalog = _catalog_columns(all_schemas)
-    if not catalog:
-        return []
     try:
         statement = sqlglot.parse_one(sql, dialect=dialect or None)
         scopes = traverse_scope(statement)
     except (OptimizeError, ParseError, TokenError):
+        return []
+    ordered = any(t.alias_column_names for t in statement.find_all(exp.Table))
+    catalog = _catalog_columns(all_schemas, ordered=ordered)
+    if not catalog:
         return []
 
     unresolved: list[str] = []

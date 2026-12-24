@@ -11,20 +11,20 @@ import time
 import uuid
 
 import pandas as pd
+from sqlglot import exp
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from tqdm import tqdm
 
+from auto_ontology.catalog.constants import Props
+from auto_ontology.catalog.model import Query, Schema
 from auto_ontology.catalog.normalize import chunks
 from auto_ontology.catalog.store.queries import (
-    add_query,
+    SqlBindingConflict,
+    add_history_query,
     get_candidate_sql_ids,
     get_sql_by_full_query,
     load_sqls_to_tables,
-    update_counters_and_timestamps_for_query_and_affected_data,
 )
-
-
-from auto_ontology.catalog.model.query import Query
-from auto_ontology.catalog.constants import Props
 from auto_ontology.catalog.parsers.sqlglot_extractor import (
     ExtractionResult,
     extract_tables_and_columns,
@@ -33,8 +33,107 @@ from auto_ontology.catalog.parsers.query_comparator import (
     compare_queries,
     normalize_sql,
 )
+from auto_ontology.connectors import SQLDatabase, get_connectors
+from auto_ontology.connectors.snowflake import snowflake_catalog_name
 
 logger = logging.getLogger(__name__)
+
+
+def _source_catalog(connector: SQLDatabase, schema: str) -> exp.Identifier | None:
+    """Return the physical catalog, which can differ from the routing key."""
+    dialect = connector.dialect
+    # BigQuery datasets may belong to different projects. A placeholder
+    # avoids looking up wildcard shards while resolving the dataset owner.
+    reference = exp.to_table(connector.qualify(schema, "_"), dialect=dialect)
+    if reference.catalog:
+        return reference.args["catalog"]
+    if dialect == "snowflake":
+        return exp.to_identifier(
+            snowflake_catalog_name(connector.database_name), quoted=True
+        )
+    if dialect in ("fabric", "tsql", "postgres", "duckdb"):
+        return exp.to_identifier(connector.database_name, quoted=True)
+    return None
+
+
+def _check_catalog(
+    table: exp.Table,
+    schema: Schema | None,
+    dialects: list[str],
+    connector: SQLDatabase | None,
+) -> tuple[str | None, str]:
+    """Return the owner to narrow a merged schema to, and the binding dialect."""
+    message = f"Cannot verify the source of {exp.table_name(table)}"
+    # The key used by table, join and union binding is split on dots.
+    if (
+        "." in table.db
+        or "." in table.name
+        or (table.catalog and len(table.parts) != 3)
+    ):
+        raise ValueError(message)
+    tables = getattr(schema, "tables_df", None)
+    rows = (
+        tables.loc[tables["table_name_lower"] == table.name.lower()]
+        if tables is not None
+        else None
+    )
+    if rows is None or len(rows) == 0:
+        if table.catalog:
+            raise ValueError(message)
+        return None, dialects[0]
+
+    dialect = dialects[0]
+    selected_owner = None
+    if table.catalog or len(set(dialects)) > 1:
+        # Ingestion already has a live connector. Rebuilding the registry
+        # here can fail because of an unrelated connection.
+        connections = [connector] if connector is not None else get_connectors()
+        owners = (
+            rows["database_name"].unique()
+            if "database_name" in rows
+            else [schema.get_database_name()]
+        )
+        matches = []
+        for owner in owners:
+            sources = [c for c in connections if c.database_name == owner]
+            if len(sources) != 1:
+                if table.catalog:
+                    raise ValueError(message)
+                continue
+            source = sources[0]
+            if table.catalog:
+                catalog = _source_catalog(source, rows.iloc[0]["table_schema"])
+                if catalog is None:
+                    # A two-part-only source cannot own a three-part name.
+                    continue
+                expected = normalize_identifiers(catalog, dialect=source.dialect).name
+                actual = normalize_identifiers(
+                    table.copy(), dialect=source.dialect
+                ).catalog
+                if actual != expected:
+                    continue
+            matches.append(source)
+        if len(matches) == 1:
+            dialect = matches[0].dialect
+            if table.catalog and len(owners) > 1:
+                selected_owner = matches[0].database_name
+                rows = rows.loc[rows["database_name"] == selected_owner]
+        elif table.catalog:
+            raise ValueError(message)
+
+    if len(rows) != 1:
+        raise ValueError(f"{message}. Ambiguous table name.")
+    row = rows.iloc[0]
+    physical = exp.table_(row["table_name"], db=row["table_schema"], quoted=True)
+    actual = table.copy()
+    # BigQuery normalizes bare names as aliases unless the dataset is known.
+    if dialect == "bigquery" and not actual.db:
+        actual.set("db", physical.args["db"].copy())
+    normalize_identifiers(physical, dialect=dialect)
+    normalize_identifiers(actual, dialect=dialect)
+    if actual.name != physical.name or (actual.db and actual.db != physical.db):
+        raise ValueError(message)
+    return selected_owner, dialect
 
 
 def parse_query_slim(
@@ -42,6 +141,8 @@ def parse_query_slim(
     query_obj: Query,
     schemas: dict,
     dialects: list[str],
+    *,
+    connector: SQLDatabase | None = None,
 ) -> bool:
     """Parse a SQL query using sqlglot extraction.
 
@@ -52,12 +153,28 @@ def parse_query_slim(
 
     Returns True when at least one recognised table was found, False otherwise.
     """
+    # Keep owner selection local to this query. A cached snapshot can serve
+    # queries for both east.sales.orders and west.sales.orders in one export.
+    bound_schemas = schemas.copy()
+
+    def check_catalog(table: exp.Table, schema_name: str | None) -> str:
+        owner, dialect = _check_catalog(
+            table, schemas.get(schema_name), dialects, connector
+        )
+        if owner is not None and schema_name is not None:
+            bound_schemas[schema_name] = bound_schemas[schema_name].for_table_owner(
+                table.name, owner
+            )
+        return dialect
+
     extraction: ExtractionResult = extract_tables_and_columns(
         sql=sql_text,
         dialects=dialects,
-        all_schemas=schemas,
+        all_schemas=bound_schemas,
+        check_catalog=check_catalog,
     )
 
+    query_obj.schemas = bound_schemas
     query_obj.ast_node_count = extraction.ast_node_count
     query_obj.join_count = len(extraction.joins)
     query_obj.union_count = len(extraction.unions)
@@ -71,9 +188,9 @@ def parse_query_slim(
     for table_key, match in extraction.tables.items():
         bare_name = table_key.split(".")[-1]
 
-        schema = schemas.get(match.schema_name) if match.schema_name else None
+        schema = bound_schemas.get(match.schema_name) if match.schema_name else None
         if schema is None and "." not in table_key:
-            for s in schemas.values():
+            for s in bound_schemas.values():
                 if s.table_exists(bare_name):
                     schema = s
                     break
@@ -222,19 +339,30 @@ def _try_merge_with_graph(
 ) -> bool:
     """Check whether an equivalent query already exists in the graph.
 
-    1. Exact text match (cheapest).
+    1. Exact text, rechecking the source and repairing stale bindings on write.
     2. Structural comparison against candidates pre-filtered by
        table-set, column-set (leaves), and AST node count — mirroring
        the old ``get_sqls_connected_to_tables`` heuristic.
 
     Returns ``True`` if a match was found and counters were updated.
     """
-    exact_id = get_sql_by_full_query(sql_text)
-    if exact_id:
-        update_counters_and_timestamps_for_query_and_affected_data(
-            identical_sql_id=exact_id,
-            sql_node=query_obj.sql_node,
-        )
+    if get_sql_by_full_query(sql_text):
+        if add_history_query(query_obj) and "sql_id" in sqls_tbls_df:
+            # Later literal variants in this batch must see the repaired bindings.
+            sql_id = query_obj.sql_node.get_id()
+            matches = sqls_tbls_df.index[sqls_tbls_df["sql_id"] == sql_id]
+            # A shared definition can create a new per-source row. Append it
+            # without replacing the definition in this batch's snapshot.
+            for index in matches.tolist() or [len(sqls_tbls_df)]:
+                sqls_tbls_df.loc[index] = {
+                    "sql_id": sql_id,
+                    "tbls": query_obj.get_tables_ids(),
+                    "cols": query_obj.get_column_ids(),
+                    "nodes_count": query_obj.get_nodes_counter(),
+                    "join_count": query_obj.get_join_count(),
+                    "union_count": query_obj.get_union_count(),
+                    "sql_full_query": sql_text,
+                }
         logger.info("Found existing SQL in graph by full text; updated counters.")
         return True
 
@@ -251,10 +379,12 @@ def _try_merge_with_graph(
         if not cand_sql:
             continue
         if _compare_queries(sql_text, cand_sql, dialects):
-            update_counters_and_timestamps_for_query_and_affected_data(
-                identical_sql_id=cand["sql_id"],
-                sql_node=query_obj.sql_node,
-            )
+            try:
+                add_history_query(query_obj, equivalent_id=cand["sql_id"])
+            except SqlBindingConflict:
+                # A structural candidate can have changed since the snapshot.
+                # Keep this distinct SQL text eligible for its own insertion.
+                continue
             logger.info(
                 "Found structurally equivalent SQL %s in graph; updated counters.",
                 cand["sql_id"],
@@ -286,7 +416,7 @@ def _try_merge_in_memory(
     table_index: dict[frozenset, list[str]],
     parsed_queries: dict[str, Query],
     norm_cache: dict[str, str | None],
-) -> bool:
+) -> str | None:
     """Check whether a structurally equivalent query is already accumulated in memory.
 
     Uses a table-set index (``table_index``) so only queries that share the
@@ -294,7 +424,7 @@ def _try_merge_in_memory(
     IDs (leaves) and AST node count before falling through to the cached
     normalised-string comparison.
 
-    Returns ``True`` if a duplicate was found and its counter was bumped.
+    Return the ID of the query whose counter was increased, or ``None``.
     """
     tbl_key = frozenset(query_obj.get_tables_ids())
     col_set = frozenset(query_obj.get_column_ids())
@@ -307,7 +437,7 @@ def _try_merge_in_memory(
         new_norm = _normalize_sql(sql_text, dialects)
         norm_cache[query_obj.id] = new_norm
     if new_norm is None:
-        return False
+        return None
 
     for qid in table_index.get(tbl_key, []):
         existing_q = parsed_queries[qid]
@@ -333,7 +463,10 @@ def _try_merge_in_memory(
         if new_norm == existing_norm:
             props = existing_q.sql_node.get_properties()
             props["total_counter"] = props.get("total_counter", 0) + sql_count
-            existing_q.sql_node.add_property("total_counter", props["total_counter"])
+            props["last_query_timestamp"] = max(
+                props["last_query_timestamp"],
+                query_obj.sql_node.get_properties()["last_query_timestamp"],
+            )
             # Carry over the incoming query's per-month counters so a
             # different month from the deduplicated query is not lost.
             for key, val in query_obj.sql_node.get_properties().items():
@@ -344,8 +477,8 @@ def _try_merge_in_memory(
                 "Merged structurally equivalent query into in-memory query %s.",
                 qid,
             )
-            return True
-    return False
+            return qid
+    return None
 
 
 def parse_queries_df(
@@ -354,7 +487,10 @@ def parse_queries_df(
     queries_df: pd.DataFrame,
     schemas: dict,
     sqls_tbls_df: pd.DataFrame | None = None,
-) -> list[dict[str, str]]:
+    *,
+    connector: SQLDatabase | None = None,
+    rows_by_query: dict[str, list[dict]] | None = None,
+) -> list[dict]:
     """Parse rows from *queries_df* and accumulate unique queries in *parsed_queries*.
 
     *parsed_queries* is mutated in-place so that each newly parsed query can
@@ -363,7 +499,8 @@ def parse_queries_df(
 
     *sqls_tbls_df* is an optional pre-loaded DataFrame from
     :func:`load_sqls_to_tables` (passed in to avoid re-querying the graph
-    for every chunk).
+    for every chunk). *rows_by_query* retains the original inputs for each
+    pending write, including rows merged into a single statement.
     """
     if sqls_tbls_df is None:
         sqls_tbls_df = load_sqls_to_tables()
@@ -373,7 +510,7 @@ def parse_queries_df(
     for qid, q in parsed_queries.items():
         table_index[frozenset(q.get_tables_ids())].append(qid)
 
-    failed_queries: list[dict[str, str]] = []
+    failed_queries: list[dict] = []
     for _, row in queries_df.iterrows():
         try:
             sql_id = str(uuid.uuid4())
@@ -393,6 +530,7 @@ def parse_queries_df(
                 query_obj=query_obj,
                 schemas=schemas,
                 dialects=dialects,
+                connector=connector,
             )
             if not is_parsed:
                 continue
@@ -400,7 +538,7 @@ def parse_queries_df(
             if _try_merge_with_graph(query_obj, sql_text, dialects, sqls_tbls_df):
                 continue
 
-            if _try_merge_in_memory(
+            merged_id = _try_merge_in_memory(
                 sql_text,
                 sql_count,
                 dialects,
@@ -408,7 +546,12 @@ def parse_queries_df(
                 table_index,
                 parsed_queries,
                 norm_cache,
-            ):
+            )
+            if rows_by_query is not None:
+                rows_by_query.setdefault(merged_id or query_obj.id, []).append(
+                    row.to_dict()
+                )
+            if merged_id is not None:
                 continue
 
             query_obj.sql_node.add_property(
@@ -422,27 +565,37 @@ def parse_queries_df(
         except Exception as err:
             logger.info("Failed parsing query")
             logger.exception(err)
-            failed_queries.append(row)
+            failed_queries.append(row.to_dict())
     return failed_queries
 
 
-def populate_queries(schemas, queries_df, num_workers, dialects):
+def populate_queries(
+    schemas: dict,
+    queries_df: pd.DataFrame,
+    num_workers: int,
+    dialects: list[str],
+    *,
+    connector: SQLDatabase | None = None,
+) -> list[dict]:
     before = time.time()
     logger.info(f"Starting to parse {len(queries_df)} queries.")
 
-    failed_queries: list[dict[str, str]] = []
+    failed_queries: list[dict] = []
     if not queries_df.empty:
         queries_chunks = list(chunks(queries_df.to_dict(orient="records"), 500))
         for i, chunk in enumerate(queries_chunks):
             logger.info(f"chunk {i + 1} out of {len(queries_chunks)} chunks")
             sqls_tbls_df = load_sqls_to_tables()
             parsed_queries: dict[str, Query] = {}
+            rows_by_query: dict[str, list[dict]] = {}
             chunk_failed = parse_queries_df(
                 dialects=dialects,
                 parsed_queries=parsed_queries,
                 queries_df=pd.DataFrame(chunk),
                 schemas=schemas,
                 sqls_tbls_df=sqls_tbls_df,
+                connector=connector,
+                rows_by_query=rows_by_query,
             )
             failed_queries += chunk_failed
 
@@ -453,15 +606,16 @@ def populate_queries(schemas, queries_df, num_workers, dialects):
                 maxinterval=10,
             ) as pbar:
                 with ThreadPoolExecutor(num_workers) as executor:
-                    futures = (
-                        executor.submit(add_query, q.get_edges())
+                    futures = {
+                        executor.submit(add_history_query, q): q.id
                         for q in parsed_queries.values()
-                    )
+                    }
                     for future in as_completed(futures):
                         try:
                             future.result()
                         except Exception:
                             logger.exception("Failed to persist query to graph.")
+                            failed_queries.extend(rows_by_query[futures[future]])
                         pbar.update(1)
 
     logger.info(f"Time took to parse and insert queries: {time.time() - before}")

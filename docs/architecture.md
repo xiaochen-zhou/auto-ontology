@@ -143,6 +143,29 @@ yet, so terms you've edited are kept.
 | Embed tables and columns into pgvector | `EMBED` | On | `EMBED_*` |
 | Replay tagging rules (only when compilation is off) | Rules | On when rules exist | **Settings → Rules** |
 
+#### Query history with uncertain sources
+
+Saving a definition does not record an execution. If definitions in several
+databases share SQL text, ingestion records each database's history in a
+separate `sql_query` row. It also keeps new sightings separate from legacy
+counts whose original source can no longer be verified after a reset.
+
+When the catalog resolves only some tables, ingestion keeps existing links
+intact and defers the count and latest timestamp. To inspect these sightings
+without exposing the SQL text, run this query against the catalog.
+
+```sql
+SELECT sql_query_id, database_name, total_counter, last_query_timestamp
+FROM sql_query__deferred_usage
+ORDER BY last_query_timestamp DESC;
+```
+
+Check the source connection and catalog filters for missing tables.
+The next fully resolved sighting of the same SQL in that database
+incorporates its deferred count in the same transaction.
+Other databases' counts stay separate. Resetting a database clears its
+deferred counts.
+
 ### Per-table pass
 
 `auto_ontology/semantic/visit_enter.py` (`process_table`), three tables at a

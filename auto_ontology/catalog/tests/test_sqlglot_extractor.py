@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 import pandas as pd
+import pytest
 
 from auto_ontology.catalog.parsers.sqlglot_extractor import (
     extract_tables_and_columns,
@@ -89,13 +90,99 @@ def test_extract_tables_and_columns_aggregate_argument_named_like_an_output() ->
 
 
 def test_extract_tables_and_columns_scalar_function_of_an_output_alias() -> None:
-    """``ORDER BY ABS(total)`` reads the output alias, not a column of the table."""
+    """Without metadata, do not invent an input column named like the output."""
     result = extract_tables_and_columns(
         "SELECT SUM(b) AS total, c FROM t GROUP BY c ORDER BY ABS(total)",
         ["postgres"],
         {},
     )
     assert result.tables["t"].columns == {"b", "c"}
+
+
+@pytest.mark.parametrize(
+    ("sort", "expected"),
+    [("a DESC", set()), ("(a)", set()), ("ABS(a)", {"a"}), ("a + 1", {"a"})],
+)
+def test_postgres_order_by_expression_reads_an_input_column(
+    sort: str, expected: set[str]
+) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame([{"table_name": "t", "column_name": "a"}])
+    result = extract_tables_and_columns(
+        f"SELECT 1 AS a FROM public.t ORDER BY {sort}", ["postgres"], {"public": schema}
+    )
+    assert result.tables["public.t"].columns == expected
+
+
+@pytest.mark.parametrize(
+    ("inner", "expected"),
+    [
+        ("SELECT 1 AS a FROM u ORDER BY ABS(a) LIMIT 1", {"a"}),
+        ("SELECT 1 AS a FROM missing ORDER BY ABS(a) LIMIT 1", set()),
+        ("SELECT 1 AS a FROM (SELECT * FROM missing) m ORDER BY ABS(a) LIMIT 1", set()),
+        ("SELECT 1 AS a FROM u ORDER BY a LIMIT 1", set()),
+    ],
+)
+def test_bare_sort_input_can_correlate_only_past_known_sources(
+    inner: str, expected: set[str]
+) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [("t", "a"), ("u", "c")], columns=["table_name", "column_name"]
+    )
+    result = extract_tables_and_columns(
+        f"SELECT ({inner}) FROM public.t", ["postgres"], {"public": schema}
+    )
+    assert result.tables["public.t"].columns == expected
+
+
+@pytest.mark.parametrize("source,expected", [("public.u", {"a"}), ("missing", set())])
+def test_correlated_sort_input_through_set_operations(
+    source: str, expected: set[str]
+) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [("t", "a"), ("u", "b")], columns=["table_name", "column_name"]
+    )
+    result = extract_tables_and_columns(
+        f"""SELECT 1 FROM public.t WHERE EXISTS (
+            ((SELECT 1 AS a FROM {source} ORDER BY ABS(a) LIMIT 1)
+             UNION ALL SELECT 1 FROM public.u)
+            INTERSECT SELECT 1 FROM public.u)""",
+        ["postgres"],
+        {"public": schema},
+    )
+    assert result.tables["public.t"].columns == expected
+
+
+def test_schema_lookup_keeps_bare_and_qualified_uses_of_the_same_table() -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame([{"table_name": "t", "column_name": "a"}])
+    result = extract_tables_and_columns(
+        "SELECT 1 AS a FROM t WHERE EXISTS (SELECT 1 FROM public.t) ORDER BY ABS(a)",
+        ["postgres"],
+        {"public": schema},
+    )
+    assert result.tables["t"].columns == {"a"}
+    assert not result.tables["public.t"].columns
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("UPDATE public.t SET a=b", {"a", "b"}),
+        ("UPDATE public.t SET a=(SELECT t.b)", {"a", "b"}),
+        ("DELETE FROM public.t WHERE a>0", {"a"}),
+        ('WITH c AS (SELECT 1 AS d) SELECT "ID" FROM public.t CROSS JOIN c', {"id"}),
+    ],
+)
+def test_scoped_lookup_keeps_unambiguous_inputs(sql: str, expected: set[str]) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "t", "column_name": c} for c in ("a", "b", "ID")]
+    )
+    result = extract_tables_and_columns(sql, ["postgres"], {"public": schema})
+    assert result.tables["public.t"].columns == expected
 
 
 def test_extract_tables_and_columns_duplicate_alias_keeps_the_tables() -> None:
@@ -123,6 +210,75 @@ def test_extract_tables_and_columns_cte_with_count_star_from_real_table() -> Non
     )
     assert "real_tbl" in result.tables
     assert "cte" not in result.tables
+
+
+def test_cte_keeps_a_qualified_source_with_the_same_name() -> None:
+    result = extract_tables_and_columns(
+        "WITH orders AS (SELECT id FROM sales.orders) SELECT id FROM orders",
+        ["postgres"],
+        {},
+    )
+    assert set(result.tables) == {"sales.orders"}
+    assert result.tables["sales.orders"].columns == {"id"}
+
+
+@pytest.mark.parametrize(
+    ("projection", "outer_sql", "expected"),
+    [
+        ("customer_id AS buyer", "SELECT orders.buyer FROM orders", {"customer_id"}),
+        (
+            "customer_id + 1 AS buyer",
+            "SELECT orders.buyer FROM orders",
+            {"customer_id"},
+        ),
+        ("1 AS buyer", "SELECT orders.buyer FROM orders", set()),
+        ("customer_id", "SELECT orders.customer_id FROM orders", {"customer_id"}),
+        ("customer_id", "SELECT orders.buyer FROM orders", {"customer_id"}),
+        ("buyer", "SELECT orders.buyer FROM orders", {"buyer"}),
+        (
+            "customer_id AS buyer",
+            "SELECT orders.buyer FROM orders ORDER BY buyer",
+            {"customer_id"},
+        ),
+        (
+            "customer_id AS buyer",
+            "SELECT orders.buyer FROM orders ORDER BY ABS(buyer)",
+            {"customer_id"},
+        ),
+        ("1 AS buyer", "SELECT orders.buyer FROM orders ORDER BY 1", set()),
+    ],
+)
+def test_cte_output_name_matching_a_catalog_column(
+    projection: str, outer_sql: str, expected: set[str]
+) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [
+            {"table_name": "orders", "column_name": "customer_id"},
+            {"table_name": "orders", "column_name": "buyer"},
+        ]
+    )
+    result = extract_tables_and_columns(
+        f"WITH orders AS (SELECT {projection} FROM sales.orders) {outer_sql}",
+        ["postgres"],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == expected
+
+
+def test_join_through_a_cte_named_after_its_qualified_source() -> None:
+    result = extract_tables_and_columns(
+        """WITH orders AS (SELECT o.customer_id AS buyer FROM sales.orders o)
+           SELECT c.id FROM orders r JOIN customers c ON r.buyer = c.id""",
+        ["postgres"],
+        {},
+    )
+    assert set(result.tables) == {"sales.orders", "customers"}
+    assert result.tables["sales.orders"].columns == {"customer_id"}
+    assert [
+        (j.left_table, j.left_column, j.right_table, j.right_column)
+        for j in result.joins
+    ] == [("customers", "id", "sales.orders", "customer_id")]
 
 
 def test_extract_tables_and_columns_ctes_reusing_an_alias_resolve_per_scope() -> None:
@@ -211,20 +367,13 @@ def test_extract_tables_and_columns_cte_alias_shadowing_the_outer_alias() -> Non
     ] == [("customers", "id", "returns", "customer_id")]
 
 
-def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup() -> None:
-    """A column qualified by a CTE name is still attributed through all_schemas.
-
-    ``events`` is not in the catalog, so ``c.amount`` cannot be resolved by
-    qualify.  With a non-empty ``all_schemas`` it falls to the schema-assisted
-    lookup, which finds ``amount`` on the one catalogued table the query reads.
-    Per-scope alias resolution must not drop that path.
-    """
+@pytest.mark.parametrize("known_events", [False, True])
+def test_wildcard_cte_columns_stay_with_their_source(known_events: bool) -> None:
+    """Only the CTE's own events source can supply c.amount."""
     schema = MagicMock()
+    tables = ["orders", "events"] if known_events else ["orders"]
     schema.columns_df = pd.DataFrame(
-        [
-            {"table_name": "orders", "column_name": "id"},
-            {"table_name": "orders", "column_name": "amount"},
-        ]
+        [{"table_name": t, "column_name": c} for t in tables for c in ("id", "amount")]
     )
     result = extract_tables_and_columns(
         """WITH c AS (SELECT * FROM events e)
@@ -232,7 +381,47 @@ def test_extract_tables_and_columns_cte_qualified_column_uses_schema_lookup() ->
         ["postgres"],
         {"public": schema},
     )
-    assert result.tables["orders"].columns == {"id", "amount"}
+    assert result.tables["orders"].columns == {"id"}
+    assert result.tables["events"].columns == (
+        {"id", "amount"} if known_events else set()
+    )
+
+
+@pytest.mark.parametrize("ref", ["amount", "c.amount", "orders.amount"])
+def test_unexpanded_star_blocks_inferred_correlation_only(ref: str) -> None:
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "orders", "column_name": c} for c in ("id", "amount")]
+    )
+    result = extract_tables_and_columns(
+        f"""WITH c AS (SELECT * FROM missing),
+            orders AS (SELECT id FROM sales.orders
+                       WHERE EXISTS(SELECT 1 FROM c WHERE {ref} > 0))
+            SELECT id FROM orders""",
+        ["postgres"],
+        {"sales": schema},
+    )
+    expected = {"id", "amount"} if ref == "orders.amount" else {"id"}
+    assert result.tables["sales.orders"].columns == expected
+
+
+@pytest.mark.parametrize("inner_projection", ["*", "*, 1 AS amount"])
+def test_cte_output_names_are_scoped_to_their_definition(inner_projection: str) -> None:
+    """The inner c cannot refer to a column on the outer c's source."""
+    schema = MagicMock()
+    schema.columns_df = pd.DataFrame(
+        [{"table_name": "orders", "column_name": c} for c in ("id", "buyer", "amount")]
+    )
+    result = extract_tables_and_columns(
+        f"""WITH c AS (SELECT id AS buyer, 1 AS amount FROM sales.orders)
+           SELECT c.buyer FROM c WHERE EXISTS (
+               WITH c AS (SELECT {inner_projection} FROM events)
+               SELECT 1 FROM c WHERE c.amount > 0
+           )""",
+        ["postgres"],
+        {"sales": schema},
+    )
+    assert result.tables["sales.orders"].columns == {"id"}
 
 
 def test_extract_tables_and_columns_nested_derived_alias_shadowing_the_outer_alias() -> (

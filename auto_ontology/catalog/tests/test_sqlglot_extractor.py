@@ -158,6 +158,12 @@ def test_extract_tables_and_columns_correlated_subquery_reusing_the_outer_alias(
     ] == [("customers", "id", "orders", "customer_id")]
 
 
+def test_negated_join_does_not_supply_positive_pairs() -> None:
+    on = "ON t.id = u.id AND NOT (t.x = u.x OR t.y BETWEEN u.lo AND u.hi)"
+    result = extract_tables_and_columns(f"SELECT * FROM t JOIN u {on}", ["mysql"], {})
+    assert [j.left_column for j in result.joins] == ["id"]
+
+
 def test_extract_tables_and_columns_derived_alias_shadowing_the_outer_alias() -> None:
     """A derived table reusing the outer alias resolves in its own scope.
 

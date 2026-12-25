@@ -520,12 +520,16 @@ def _extract_join_pairs(
             on_expr = join_node.args.get("on")
             if on_expr:
                 for cmp in on_expr.find_all(*_BINARY_CMP):
+                    if isinstance(cmp.find_ancestor(exp.Not, exp.Join), exp.Not):
+                        continue
                     lc = _unwrap_column(cmp.left)
                     rc = _unwrap_column(cmp.right)
                     if lc and rc:
                         _try_add(lc, rc, _OP_SYMBOL.get(type(cmp), "="))
 
                 for between in on_expr.find_all(exp.Between):
+                    if isinstance(between.find_ancestor(exp.Not, exp.Join), exp.Not):
+                        continue
                     main_c = _unwrap_column(between.this)
                     low_arg = between.args.get("low")
                     high_arg = between.args.get("high")

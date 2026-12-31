@@ -15,10 +15,9 @@ from tqdm import tqdm
 
 from auto_ontology.catalog.normalize import chunks
 from auto_ontology.catalog.store.queries import (
-    add_query,
     get_candidate_sql_ids,
-    get_sql_by_full_query,
     load_sqls_to_tables,
+    record_query,
     update_counters_and_timestamps_for_query_and_affected_data,
 )
 
@@ -229,13 +228,21 @@ def _try_merge_with_graph(
 
     Returns ``True`` if a match was found and counters were updated.
     """
-    exact_id = get_sql_by_full_query(sql_text)
-    if exact_id:
-        update_counters_and_timestamps_for_query_and_affected_data(
-            identical_sql_id=exact_id,
-            sql_node=query_obj.sql_node,
-        )
-        logger.info("Found existing SQL in graph by full text; updated counters.")
+    if sql_text in sqls_tbls_df.index:
+        stored = sqls_tbls_df.loc[sql_text]
+        # Identical text can resolve to different catalog ids in another database.
+        new_tables = set(query_obj.get_tables_ids()).difference(stored["tbls"])
+        new_columns = set(query_obj.get_column_ids()).difference(stored["cols"])
+        if new_tables or new_columns:
+            record_query(query_obj)
+            # Further sightings in this chunk can take the counter-only path.
+            sqls_tbls_df.at[sql_text, "tbls"] = stored["tbls"] + list(new_tables)
+            sqls_tbls_df.at[sql_text, "cols"] = stored["cols"] + list(new_columns)
+        else:
+            update_counters_and_timestamps_for_query_and_affected_data(
+                identical_sql_id=stored["sql_id"],
+                sql_node=query_obj.sql_node,
+            )
         return True
 
     candidates = get_candidate_sql_ids(
@@ -367,6 +374,8 @@ def parse_queries_df(
     """
     if sqls_tbls_df is None:
         sqls_tbls_df = load_sqls_to_tables()
+    if not sqls_tbls_df.empty:
+        sqls_tbls_df = sqls_tbls_df.set_index("sql_full_query", drop=False)
 
     table_index: dict[frozenset, list[str]] = defaultdict(list)
     norm_cache: dict[str, str | None] = {}
@@ -454,7 +463,7 @@ def populate_queries(schemas, queries_df, num_workers, dialects):
             ) as pbar:
                 with ThreadPoolExecutor(num_workers) as executor:
                     futures = (
-                        executor.submit(add_query, q.get_edges())
+                        executor.submit(record_query, q)
                         for q in parsed_queries.values()
                     )
                     for future in as_completed(futures):

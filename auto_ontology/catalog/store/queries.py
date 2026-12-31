@@ -32,8 +32,9 @@ import pandas as pd
 from sqlalchemy import Text, cast, distinct, func, literal, select, update
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 
-from auto_ontology.catalog.constants import Edges, Props
+from auto_ontology.catalog.constants import Edges, Labels, Props
 from auto_ontology.catalog.model.node import CatalogNode
+from auto_ontology.catalog.model.query import Query
 
 # Pure, so it lives outside this module rather than being reimplemented.
 from auto_ontology.catalog.query_stats import (  # noqa: F401
@@ -219,20 +220,42 @@ def _dedupe(array):
     ).scalar_subquery()
 
 
-def get_sql_by_full_query(sql_full_query: str):
-    """The statement's id, or None.
+def record_query(query: Query) -> None:
+    """Record one history observation and all its resolved links atomically.
 
-    Matched through ``md5`` on both sides so the ``uq_sql_query_text_md5``
-    expression index applies; comparing the column directly is a sequential
-    scan. See ``registry.EntitySpec.key_expressions``.
+    A concurrent ingest can insert the same text after the chunk was loaded.
+    Use the id returned by the database for both the links and JOIN/UNION refs.
     """
-    rows = store().query_read(
-        select(s.sql_query.c.id).where(
-            func.md5(s.sql_query.c.sql_full_query)
-            == func.md5(literal(sql_full_query, Text))
-        )
+    values = registry.projected(Labels.SQL, query.sql_node.get_properties())
+    statement = insert(s.sql_query).values(**values)
+    statement = statement.on_conflict_do_update(
+        index_elements=[registry.entity_spec(Labels.SQL).conflict_expression],
+        set_={
+            "total_counter": s.sql_query.c.total_counter
+            + statement.excluded.total_counter,
+            "last_query_timestamp": statement.excluded.last_query_timestamp,
+        },
     )
-    return rows[0]["id"] if rows else None
+    with write_transaction():
+        sql_id = store().query_write(statement.returning(s.sql_query.c.id))[0]["id"]
+        # Catalog ingestion has already persisted the table and column ids.
+        for table, key, ids in (
+            (s.sql_query__table, "table_id", query.get_tables_ids()),
+            (s.sql_query__column, "column_id", query.get_column_ids()),
+        ):
+            if ids:
+                links = [{"sql_query_id": sql_id, key: target} for target in ids]
+                store().query_write(
+                    insert(table).values(links).on_conflict_do_nothing()
+                )
+
+        # Lock shared JOIN and UNION rows in a consistent order to avoid deadlocks.
+        ref_edges = (edge for edge in query.get_edges() if "refs" in edge[2])
+        for source, target, props in sorted(
+            ref_edges, key=lambda edge: (_link_kind(edge[2]), edge[0].id, edge[1].id)
+        ):
+            refs = [f"{sql_id}|{ref.partition('|')[2]}" for ref in props["refs"]]
+            _write_link(source, target, {**props, "refs": refs})
 
 
 def update_counters_and_timestamps_for_query_and_affected_data(
